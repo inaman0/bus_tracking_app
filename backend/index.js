@@ -1,106 +1,186 @@
-const express = require("express");
-const http = require("http");
-const cors = require("cors");
-const axios = require("axios");
-const { Server } = require("socket.io");
+const express = require('express')
+const http = require('http')
+const cors = require('cors')
+const axios = require('axios')
+const { Server } = require('socket.io')
 
-const PORT = process.env.PORT || 5001;
-const HOST = process.env.HOST || "127.0.0.1";
+const PORT = process.env.PORT || 5001
+
+const HOST = process.env.HOST || '127.0.0.1'
+
 const CLIENT_ORIGINS = (
-  process.env.CLIENT_ORIGIN ||
-  "http://localhost:5173,http://127.0.0.1:5173"
+  process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173'
 )
-  .split(",")
-  .map((origin) => origin.trim());
-const OSRM_BASE_URL =
-  process.env.OSRM_BASE_URL || "https://router.project-osrm.org";
+  .split(',')
+  .map(v => v.trim())
 
-const app = express();
-const server = http.createServer(app);
+const OSRM_BASE_URL =
+  process.env.OSRM_BASE_URL || 'https://router.project-osrm.org'
+
+const app = express()
+
+const server = http.createServer(app)
+
 const io = new Server(server, {
   cors: {
     origin: CLIENT_ORIGINS,
-    methods: ["GET", "POST"],
-  },
-});
+    methods: ['GET', 'POST']
+  }
+})
 
-const trackedLocations = new Map();
+app.use(
+  cors({
+    origin: CLIENT_ORIGINS
+  })
+)
 
-app.use(cors({ origin: CLIENT_ORIGINS }));
-app.use(express.json());
+app.use(express.json())
 
-app.get("/health", (_req, res) => {
-  res.json({ ok: true });
-});
+const trackedLocations = new Map()
 
-app.get("/api/route", async (req, res) => {
-  const { fromLat, fromLng, toLat, toLng } = req.query;
-  const coords = [fromLat, fromLng, toLat, toLng].map(Number);
+/*
+trackingId -> Set(socketIds)
+*/
+const trackerSockets = new Map()
 
-  if (coords.some((coord) => Number.isNaN(coord))) {
+app.get('/health', (_, res) => {
+  res.json({
+    ok: true
+  })
+})
+
+app.get('/api/route', async (req, res) => {
+  const { fromLat, fromLng, toLat, toLng } = req.query
+
+  const coords = [fromLat, fromLng, toLat, toLng].map(Number)
+
+  if (coords.some(n => Number.isNaN(n))) {
     return res.status(400).json({
-      error: "fromLat, fromLng, toLat, and toLng query params are required.",
-    });
+      error: 'Missing coordinates'
+    })
   }
 
   try {
-    const [startLat, startLng, endLat, endLng] = coords;
-    const routeUrl = `${OSRM_BASE_URL}/route/v1/driving/${startLng},${startLat};${endLng},${endLat}`;
-    const response = await axios.get(routeUrl, {
-      params: {
-        overview: "full",
-        geometries: "geojson",
-        steps: false,
-      },
-      timeout: 10000,
-    });
+    const [startLat, startLng, endLat, endLng] = coords
 
-    res.json(response.data);
+    const response = await axios.get(
+      `${OSRM_BASE_URL}/route/v1/driving/${startLng},${startLat};${endLng},${endLat}`,
+      {
+        params: {
+          overview: 'full',
+          geometries: 'geojson',
+          steps: false
+        }
+      }
+    )
+
+    res.json(response.data)
   } catch (error) {
     res.status(502).json({
-      error: "Unable to fetch route from OSRM.",
-      details: error.response?.data?.message || error.message,
-    });
+      error: 'OSRM failed',
+
+      details: error.message
+    })
   }
-});
+})
 
-io.on("connection", (socket) => {
-  socket.on("join-tracking", ({ trackingId }) => {
-    if (!trackingId) return;
+io.on('connection', socket => {
+  // console.log('connected:', socket.id)
 
-    socket.join(trackingId);
-    const lastLocation = trackedLocations.get(trackingId);
-    if (lastLocation) {
-      socket.emit("location-update", lastLocation);
+  socket.on('join-tracker', ({ trackingId }) => {
+    if (!trackingId) return
+
+    socket.data.role = 'tracker'
+
+    socket.data.trackingId = trackingId
+
+    socket.join(trackingId)
+
+    if (!trackerSockets.has(trackingId)) {
+      trackerSockets.set(trackingId, new Set())
     }
-  });
 
-  socket.on("location-update", (payload) => {
-    if (!payload?.trackingId) return;
+    trackerSockets.get(trackingId).add(socket.id)
+
+    socket.emit('tracker-ready', {
+      trackingId
+    })
+  })
+
+  /*
+    VIEWER JOINS
+    */
+
+  socket.on('join-viewer', ({ trackingId }) => {
+    if (!trackingId) return
+
+    socket.data.role = 'viewer'
+
+    socket.data.trackingId = trackingId
+
+    socket.join(trackingId)
+
+    const lastLocation = trackedLocations.get(trackingId)
+
+    if (lastLocation) {
+      socket.emit('location-update', lastLocation)
+    }
+
+    socket.emit('viewer-ready', {
+      trackingId
+    })
+  })
+
+  socket.on('location-update', payload => {
+    if (socket.data.role !== 'tracker') return
+
+    if (!payload?.trackingId) return
 
     const location = {
-      trackingId: String(payload.trackingId),
+      trackingId: payload.trackingId,
+
       lat: Number(payload.lat),
       lng: Number(payload.lng),
       speed: Number(payload.speed || 0),
       heading: Number(payload.heading || 0),
       accuracy: Number(payload.accuracy || 0),
-      updatedAt: new Date().toISOString(),
-    };
+      updatedAt: new Date().toISOString()
+    }
 
-    if (Number.isNaN(location.lat) || Number.isNaN(location.lng)) return;
+    trackedLocations.set(location.trackingId, location)
 
-    trackedLocations.set(location.trackingId, location);
-    io.to(location.trackingId).emit("location-update", location);
-  });
+    io.to(location.trackingId).emit('location-update', location)
+  })
 
-  socket.on("stop-tracking", ({ trackingId }) => {
-    if (!trackingId) return;
-    trackedLocations.delete(trackingId);
-    io.to(trackingId).emit("tracking-stopped", { trackingId });
-  });
-});
+  socket.on('stop-tracking', ({ trackingId }) => {
+    trackedLocations.delete(trackingId)
+
+    io.to(trackingId).emit('tracking-stopped', { trackingId })
+  })
+
+  socket.on('disconnect', () => {
+    const { trackingId, role } = socket.data
+
+    if (role === 'tracker' && trackingId) {
+      const trackers = trackerSockets.get(trackingId)
+
+      if (trackers) {
+        trackers.delete(socket.id)
+
+        if (trackers.size === 0) {
+          trackerSockets.delete(trackingId)
+
+          io.to(trackingId).emit('tracker-offline', {
+            trackingId
+          })
+        }
+      }
+    }
+
+    // console.log('disconnected:', socket.id)
+  })
+})
 
 server.listen(PORT, HOST, () => {
-  console.log(`Tracking server running on http://${HOST}:${PORT}`);
-});
+  console.log(`running http://${HOST}:${PORT}`)
+})

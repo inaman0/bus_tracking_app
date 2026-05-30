@@ -1,0 +1,22 @@
+.bus-marker__pin {
+  width: 45px;
+  height: 45px;
+  background: #1d6fff;
+  border-radius: 50%;
+  border: 3px solid white;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  color: white;
+  font-size: 11px;
+  font-weight: bold;
+  box-shadow: 0 0 10px rgba(0,0,0,0.4);
+}
+
+.destination-marker__pin {
+  width: 20px;
+  height: 20px;
+  background: red;
+  border-radius: 50%;
+  border: 2px solid white;
+}
